@@ -1,4 +1,4 @@
-namespace tarmac
+namespace valet
 
 /// Tracks whether a `POST /tun/m/assign` may already be provisioning a VM on the backend.
 @derive(Copy, Eq, Show)

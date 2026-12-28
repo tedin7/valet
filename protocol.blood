@@ -1,4 +1,4 @@
-namespace tarmac
+namespace valet
 
 /// Default Google Colab backend origin.
 pub const DEFAULT_COLAB_BASE_URL: str = "https://colab.research.google.com"

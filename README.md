@@ -1,17 +1,17 @@
-# blood-tarmac
+# valet
 
-Resilient Google Colab GPU/TPU runtime allocator and assignment-reconciliation engine written in pure Blood (`package tarmac`).
+A careful GPU valet in pure Blood: resilient Google Colab GPU/TPU runtime allocator and assignment-reconciliation state machine (`package valet`).
 
 > Independent project — not part of Blood.
 
-## Why `tarmac` exists
+## Why `valet` exists
 
 Automated Google Colab clients routinely leak paid GPU VMs under two recurring failure modes in Colab's `/tun/m/assign` API:
 
 1. **30-second proxy `HTTP 503` timeouts (`google-colab-cli#398`):** a `POST /tun/m/assign` call can time out at the edge proxy while Colab's backend finishes booting the requested GPU VM. Naively retrying with a freshly minted notebook hash (`nbh`) orphans the first paid runtime and triggers `HTTP 412 Precondition Failed` (too many active assignments).
 2. **Dropped connections mid-assign (`google-colab-cli#390`):** `RemoteDisconnected` or socket read timeouts leave the allocation outcome unknown unless the client reconciles both `/tun/m/assignments` and `GET /tun/m/assign` using the exact same `nbh`.
 
-`tarmac` solves both problems with an explicit state machine:
+`valet` solves both problems with an explicit state machine:
 
 1. Snapshots pre-existing endpoints via `list_assignments(authuser)` before issuing any assignment request.
 2. Calls `get_assign(req)` with the caller's exact `nbh`, adopting immediately if already assigned.
@@ -30,7 +30,7 @@ Automated Google Colab clients routinely leak paid GPU VMs under two recurring f
 ## Install
 
 ```sh
-blood pkg add github:tedin7/blood-tarmac@v0.1.1 --name tarmac
+blood pkg add https://github.com/tedin7/valet.git --tag v0.2.0 --name valet
 blood pkg lock
 ```
 
@@ -40,12 +40,12 @@ blood pkg lock
 namespace demo
 
 pub fn main() -> u8 {
-    let st = tarmac.FakeTransportState.new()
+    let st = valet.FakeTransportState.new()
     st.push_list_ok([])
     st.push_get_ok(.TokenNeeded { xsrf_token: "xsrf-token-1" })
     st.push_post_err(.HttpStatus { status: 503, body: "upstream timeout" })
     st.push_list_ok([
-        tarmac.ListedAssignment {
+        valet.ListedAssignment {
             endpoint: "m-s-recovered-l4"
             accelerator: .L4
             variant: .Gpu
@@ -56,12 +56,12 @@ pub fn main() -> u8 {
     let state = Shared.new_mutex(move st)
     defer Shared.release_mutex(move state)
 
-    let req = tarmac.AssignRequest.new("nbh-demo-1", .L4)
+    let req = valet.AssignRequest.new("nbh-demo-1", .L4)
     let res = provide {
-        tarmac.ColabTransport.Fake(state.share()),
-        tarmac.Sleeper.Noop,
+        valet.ColabTransport.Fake(state.share()),
+        valet.Sleeper.Noop,
     } {
-        try tarmac.assign_resilient(req, tarmac.RetryConfig.default())
+        try valet.assign_resilient(req, valet.RetryConfig.default())
     }
 
     match res {
@@ -82,7 +82,7 @@ pub fn main() -> u8 {
 
 ## Limits
 
-- `tarmac` intentionally does not bundle an HTTP/TLS client or OAuth login flow so it stays `caps: []` and independent of Blood's pre-alpha TLS stack. Production integrations implement `layer ColabTransport.Live: ColabTransport` using their chosen HTTP transport and call the provided URL builders and XSSI/JSON parsers.
+- `valet` intentionally does not bundle an HTTP/TLS client or OAuth login flow so it stays `caps: []` and independent of Blood's pre-alpha TLS stack. Production integrations implement `layer ColabTransport.Live: ColabTransport` using their chosen HTTP transport and call the provided URL builders and XSSI/JSON parsers.
 - When `list_assignments()` fails transiently during the initial baseline snapshot, `assign_resilient` refuses to guess from list diffs (avoiding false adoption of pre-existing runtimes) and reconciles exclusively via `get_assign(same_nbh)`.
 
 ## Development & Verification
@@ -95,7 +95,7 @@ blood lint
 
 ## Notes
 
-- **Independent project:** `blood-tarmac` is maintained independently and is not an official part of the Blood language or standard library.
+- **Independent project:** `valet` is maintained independently and is not an official part of the Blood language or standard library.
 - **AI assistance:** Portions of the implementation, tests, and documentation were authored with AI assistance and verified with `blood check`, `blood test --release`, and `blood lint`.
 
 ## License

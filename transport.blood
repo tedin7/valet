@@ -1,4 +1,4 @@
-namespace tarmac
+namespace valet
 
 /// Pure Blood effect service abstracting Google Colab's `/tun/m/*` HTTP endpoints.
 ///

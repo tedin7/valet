@@ -1,8 +1,9 @@
-namespace tarmac
+namespace valet
 
-// Resilient Google Colab GPU runtime allocator and assignment-reconciliation engine.
+// A careful GPU valet in pure Blood: resilient Google Colab GPU runtime allocator
+// and assignment-reconciliation engine.
 //
-// `tarmac` solves two classic failure modes in Google Colab's `/tun/m/assign` API:
+// `valet` solves two classic failure modes in Google Colab's `/tun/m/assign` API:
 // - **Orphaned GPU VMs after 30s proxy 503 timeouts** (`google-colab-cli#398`): a
 //   `POST /tun/m/assign` may time out at the proxy while the backend finishes booting
 //   the paid GPU VM. Minting a new `nbh` and retrying leaks the first VM and hits

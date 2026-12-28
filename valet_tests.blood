@@ -1,4 +1,4 @@
-namespace tarmac
+namespace valet
 
 priv fn sample_live(endpoint: str, accelerator: Accelerator, source: AcquisitionSource) -> LiveAssignment {
     LiveAssignment {
