@@ -1,0 +1,197 @@
+namespace tarmac
+
+/// Pure Blood effect service abstracting Google Colab's `/tun/m/*` HTTP endpoints.
+///
+/// Consumers in production wire a live HTTP layer (for example backed by `pkg/http` +
+/// `parse_assign_step` / `parse_post_assign_response` / `parse_assignments_response` /
+/// `parse_ccu_info_response`). Tests wire `ColabTransport.Fake` for deterministic,
+/// zero-network verification.
+pub service ColabTransport {
+    fn get_assign(req: AssignRequest) -> AssignStep fails { TransportError };
+    fn post_assign(req: AssignRequest, xsrf_token: str) -> LiveAssignment fails { TransportError };
+    fn list_assignments(authuser: u64) -> Vec<ListedAssignment> fails { TransportError };
+    fn unassign(endpoint: str, authuser: u64) -> () fails { TransportError };
+    fn ccu_info(authuser: u64) -> CcuInfo fails { TransportError };
+}
+
+/// Pure Blood effect service abstracting retry backoff delays.
+pub service Sleeper default Sleeper.Noop {
+    fn sleep_ms(ms: u64) -> ();
+}
+
+/// Zero-delay `Sleeper` layer suitable for fast unit tests.
+pub layer Sleeper.Noop: Sleeper {
+    fn sleep_ms(ms: u64) -> () {
+        let _ = ms
+    }
+}
+
+/// Recorded sleep calls captured by `Sleeper.Recording`.
+@derive(Eq, Show)
+pub struct SleepLog {
+    pub durations_ms: Vec<u64>
+}
+
+/// Creates an empty `SleepLog`.
+pub fn SleepLog.new() -> SleepLog {
+    SleepLog { durations_ms: [] }
+}
+
+/// Deterministic `Sleeper` layer that records every requested sleep duration without waiting.
+pub layer Sleeper.Recording(move log: Shared<Mutex<SleepLog>>): Sleeper {
+    fn sleep_ms(ms: u64) -> () {
+        log.with_mutex { l =>
+            l.durations_ms.push(ms)
+        }
+    }
+}
+
+/// Structured trace of every call received by `ColabTransport.Fake`.
+@derive(Eq, Show)
+pub enum RecordedCall {
+    GetAssign { req: AssignRequest }
+    PostAssign { req: AssignRequest, xsrf_token: str }
+    ListAssignments { authuser: u64 }
+    Unassign { endpoint: str, authuser: u64 }
+    CcuInfo { authuser: u64 }
+}
+
+/// Scripted FIFO response queues and call trace for `ColabTransport.Fake`.
+pub struct FakeTransportState {
+    pub get_assign_queue: Vec<Result<AssignStep, TransportError>>
+    pub post_assign_queue: Vec<Result<LiveAssignment, TransportError>>
+    pub list_assignments_queue: Vec<Result<Vec<ListedAssignment>, TransportError>>
+    pub unassign_queue: Vec<Result<(), TransportError>>
+    pub ccu_info_queue: Vec<Result<CcuInfo, TransportError>>
+    pub calls: Vec<RecordedCall>
+}
+
+/// Creates an empty `FakeTransportState`.
+pub fn FakeTransportState.new() -> FakeTransportState {
+    FakeTransportState {
+        get_assign_queue: []
+        post_assign_queue: []
+        list_assignments_queue: []
+        unassign_queue: []
+        ccu_info_queue: []
+        calls: []
+    }
+}
+
+/// Enqueues a successful `get_assign` response.
+pub fn FakeTransportState.push_get_ok(mut s: FakeTransportState, move step: AssignStep) {
+    s.get_assign_queue.push(.Ok(step))
+}
+
+/// Enqueues a `get_assign` transport failure.
+pub fn FakeTransportState.push_get_err(mut s: FakeTransportState, move err: TransportError) {
+    s.get_assign_queue.push(.Err(err))
+}
+
+/// Enqueues a successful `post_assign` response.
+pub fn FakeTransportState.push_post_ok(mut s: FakeTransportState, move live: LiveAssignment) {
+    s.post_assign_queue.push(.Ok(live))
+}
+
+/// Enqueues a `post_assign` transport failure.
+pub fn FakeTransportState.push_post_err(mut s: FakeTransportState, move err: TransportError) {
+    s.post_assign_queue.push(.Err(err))
+}
+
+/// Enqueues a successful `list_assignments` response.
+pub fn FakeTransportState.push_list_ok(mut s: FakeTransportState, move items: Vec<ListedAssignment>) {
+    s.list_assignments_queue.push(.Ok(items))
+}
+
+/// Enqueues a `list_assignments` transport failure.
+pub fn FakeTransportState.push_list_err(mut s: FakeTransportState, move err: TransportError) {
+    s.list_assignments_queue.push(.Err(err))
+}
+
+/// Enqueues a successful `unassign` response.
+pub fn FakeTransportState.push_unassign_ok(mut s: FakeTransportState) {
+    s.unassign_queue.push(.Ok(()))
+}
+
+/// Enqueues an `unassign` transport failure.
+pub fn FakeTransportState.push_unassign_err(mut s: FakeTransportState, move err: TransportError) {
+    s.unassign_queue.push(.Err(err))
+}
+
+/// Enqueues a successful `ccu_info` response.
+pub fn FakeTransportState.push_ccu_ok(mut s: FakeTransportState, move info: CcuInfo) {
+    s.ccu_info_queue.push(.Ok(info))
+}
+
+/// Enqueues a `ccu_info` transport failure.
+pub fn FakeTransportState.push_ccu_err(mut s: FakeTransportState, move err: TransportError) {
+    s.ccu_info_queue.push(.Err(err))
+}
+
+/// Deterministic in-memory `ColabTransport` layer for testing without network I/O.
+pub layer ColabTransport.Fake(move state: Shared<Mutex<FakeTransportState>>): ColabTransport {
+    fn get_assign(req: AssignRequest) -> AssignStep fails { TransportError } {
+        let next: Result<AssignStep, TransportError> = state.with_mutex { s =>
+            s.calls.push(.GetAssign { req: req.clone() })
+            try { s.get_assign_queue.remove(0)? } catch {
+                NotFound { .. } => .Err(.Parse { message: "fake get_assign queue exhausted" })
+            }
+        }
+        match move next {
+            .Ok(step) => step
+            .Err(e) => fail e
+        }
+    }
+
+    fn post_assign(req: AssignRequest, xsrf_token: str) -> LiveAssignment fails { TransportError } {
+        let next: Result<LiveAssignment, TransportError> = state.with_mutex { s =>
+            s.calls.push(.PostAssign { req: req.clone(), xsrf_token: xsrf_token.clone() })
+            try { s.post_assign_queue.remove(0)? } catch {
+                NotFound { .. } => .Err(.Parse { message: "fake post_assign queue exhausted" })
+            }
+        }
+        match move next {
+            .Ok(live) => live
+            .Err(e) => fail e
+        }
+    }
+
+    fn list_assignments(authuser: u64) -> Vec<ListedAssignment> fails { TransportError } {
+        let next: Result<Vec<ListedAssignment>, TransportError> = state.with_mutex { s =>
+            s.calls.push(.ListAssignments { authuser })
+            try { s.list_assignments_queue.remove(0)? } catch {
+                NotFound { .. } => .Err(.Parse { message: "fake list_assignments queue exhausted" })
+            }
+        }
+        match move next {
+            .Ok(items) => items
+            .Err(e) => fail e
+        }
+    }
+
+    fn unassign(endpoint: str, authuser: u64) -> () fails { TransportError } {
+        let next: Result<(), TransportError> = state.with_mutex { s =>
+            s.calls.push(.Unassign { endpoint: endpoint.clone(), authuser })
+            try { s.unassign_queue.remove(0)? } catch {
+                NotFound { .. } => .Err(.Parse { message: "fake unassign queue exhausted" })
+            }
+        }
+        match move next {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+    }
+
+    fn ccu_info(authuser: u64) -> CcuInfo fails { TransportError } {
+        let next: Result<CcuInfo, TransportError> = state.with_mutex { s =>
+            s.calls.push(.CcuInfo { authuser })
+            try { s.ccu_info_queue.remove(0)? } catch {
+                NotFound { .. } => .Err(.Parse { message: "fake ccu_info queue exhausted" })
+            }
+        }
+        match move next {
+            .Ok(info) => info
+            .Err(e) => fail e
+        }
+    }
+}

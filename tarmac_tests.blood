@@ -1,0 +1,657 @@
+namespace tarmac
+
+priv fn sample_live(endpoint: str, accelerator: Accelerator, source: AcquisitionSource) -> LiveAssignment {
+    LiveAssignment {
+        endpoint: endpoint.clone()
+        accelerator
+        variant: accelerator.variant()
+        shape: resolve_shape(accelerator, .Standard)
+        runtime_proxy_info: .Some(RuntimeProxyInfo {
+            token: "proxy-tok-xyz"
+            token_expires_in_seconds: 3600
+            url: "https://8080-$endpoint.prod.colab.dev"
+        })
+        outcome: .Some(4)
+        source
+    }
+}
+
+priv fn count_post_calls(calls: Vec<RecordedCall>) -> u64 {
+    let n: u64 = 0
+    for c in calls {
+        if c is .PostAssign { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_list_calls(calls: Vec<RecordedCall>) -> u64 {
+    let n: u64 = 0
+    for c in calls {
+        if c is .ListAssignments { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn all_assign_calls_keep_nbh(calls: Vec<RecordedCall>, expected_nbh: str) -> bool {
+    for c in calls {
+        match c {
+            .GetAssign { req } => {
+                if req.nbh != expected_nbh {
+                    return false
+                }
+            }
+            .PostAssign { req, .. } => {
+                if req.nbh != expected_nbh {
+                    return false
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+test "strip_xssi_prefix handles LF, CRLF, bare prefix, and plain JSON" {
+    assert strip_xssi_prefix(")]}'\n{\"ok\":true}") == "{\"ok\":true}"
+    assert strip_xssi_prefix(")]}'\r\n{\"ok\":true}") == "{\"ok\":true}"
+    assert strip_xssi_prefix(")]}'{\"ok\":true}") == "{\"ok\":true}"
+    assert strip_xssi_prefix("{\"ok\":true}") == "{\"ok\":true}"
+}
+
+test "resolve_shape enforces high-ram for L4, V5E1, and V6E1 only" {
+    assert resolve_shape(.L4, .Standard) == .HighRam
+    assert resolve_shape(.V5E1, .Standard) == .HighRam
+    assert resolve_shape(.V6E1, .Standard) == .HighRam
+    assert resolve_shape(.T4, .Standard) == .Standard
+    assert resolve_shape(.T4, .HighRam) == .HighRam
+    assert resolve_shape(.A100, .Standard) == .Standard
+    assert resolve_shape(.H100, .HighRam) == .HighRam
+    assert resolve_shape(.G4, .Standard) == .Standard
+    assert resolve_shape(.None, .Standard) == .Standard
+    assert resolve_shape(.None, .HighRam) == .HighRam
+}
+
+test "URL builders encode parameters, shapes, variants, and trim slashes" {
+    let l4_req = AssignRequest.new("nbh/abc+1", .L4)
+    let l4_url = build_assign_url("https://colab.research.google.com/", l4_req)
+    assert l4_url == "https://colab.research.google.com/tun/m/assign?nbh=nbh%2Fabc%2B1&authuser=0&variant=GPU&accelerator=L4&shape=hm"
+
+    let tpu_req = AssignRequest.new("nbh-tpu", .V5E1).with_authuser(2).with_version("2026.01")
+    let tpu_url = build_assign_url(DEFAULT_COLAB_BASE_URL, tpu_req)
+    assert tpu_url == "https://colab.research.google.com/tun/m/assign?nbh=nbh-tpu&authuser=2&variant=TPU&accelerator=V5E1&shape=hm&version=2026.01"
+
+    let cpu_req = AssignRequest.new("nbh-cpu", .None)
+    assert build_assign_url(DEFAULT_COLAB_BASE_URL, cpu_req) == "https://colab.research.google.com/tun/m/assign?nbh=nbh-cpu&authuser=0"
+
+    assert build_assignments_url(DEFAULT_COLAB_BASE_URL, 1) == "https://colab.research.google.com/tun/m/assignments?authuser=1"
+    assert build_unassign_url(DEFAULT_COLAB_BASE_URL, "m-s-abc123", 0) == "https://colab.research.google.com/tun/m/unassign/m-s-abc123?authuser=0"
+    assert build_ccu_info_url(DEFAULT_COLAB_BASE_URL, 0) == "https://colab.research.google.com/tun/m/ccu-info?authuser=0"
+}
+
+test "JSON parsers decode assign, assignments, and ccu-info payloads with XSSI" {
+    let token_raw = ")]}'\n{\"token\":\"xsrf-abc-123\"}"
+    let step1 = parse_assign_step(token_raw, .T4, .Standard)?
+    assert step1 == .TokenNeeded { xsrf_token: "xsrf-abc-123" }
+
+    let assigned_raw = ")]}'\n{\"endpoint\":\"m-s-a100-1\",\"accelerator\":\"A100\",\"variant\":\"GPU\",\"shape\":\"hm\",\"outcome\":4,\"runtimeProxyInfo\":{\"token\":\"p-tok\",\"tokenExpiresInSeconds\":\"3600\",\"url\":\"https://proxy.colab.dev\"}}"
+    let step2 = parse_assign_step(assigned_raw, .A100, .Standard)?
+    match step2 {
+        .AlreadyAssigned(live) => {
+            assert live.endpoint == "m-s-a100-1"
+            assert live.accelerator == .A100
+            assert live.variant == .Gpu
+            assert live.shape == .HighRam
+            assert live.outcome == .Some(4)
+            assert live.source == .AlreadyAssigned
+            assert live.runtime_proxy_info == .Some(RuntimeProxyInfo {
+                token: "p-tok"
+                token_expires_in_seconds: 3600
+                url: "https://proxy.colab.dev"
+            })
+        }
+        .TokenNeeded { .. } => assert false
+    }
+
+    let post_live = parse_post_assign_response(assigned_raw, .A100, .HighRam)?
+    assert post_live.endpoint == "m-s-a100-1"
+    assert post_live.source == .DirectPost
+    assert !post_live.is_reconciled()
+
+    let list_wrapped = ")]}'\n{\"assignments\":[{\"endpoint\":\"m-s-1\",\"accelerator\":\"T4\",\"variant\":\"GPU\",\"machineShape\":0},{\"endpoint\":\"m-s-2\",\"accelerator\":\"v6e1\",\"variant\":2,\"machineShape\":1}]}"
+    let items = parse_assignments_response(list_wrapped)?
+    assert items.len() == 2
+    assert items[0] == ListedAssignment { endpoint: "m-s-1", accelerator: .T4, variant: .Gpu, shape: .Standard }
+    assert items[1] == ListedAssignment { endpoint: "m-s-2", accelerator: .V6E1, variant: .Tpu, shape: .HighRam }
+
+    let list_bare = ")]}'\n[{\"endpoint\":\"m-s-3\",\"accelerator\":\"H100\"}]"
+    let bare_items = parse_assignments_response(list_bare)?
+    assert bare_items.len() == 1
+    assert bare_items[0].endpoint == "m-s-3"
+    assert bare_items[0].accelerator == .H100
+    assert bare_items[0].variant == .Gpu
+
+    let ccu_raw = ")]}'\n{\"currentBalance\":94.5,\"consumptionRateHourly\":1.96,\"assignmentsCount\":2,\"eligibleGpus\":[\"T4\",\"L4\",\"A100\",\"H100\"],\"ineligibleGpus\":[\"G4\"]}"
+    let ccu = parse_ccu_info_response(ccu_raw)?
+    assert ccu.current_balance == 94.5
+    assert ccu.consumption_rate_hourly == 1.96
+    assert ccu.assignments_count == 2
+    assert ccu.eligible_gpus == [.T4, .L4, .A100, .H100]
+    assert ccu.ineligible_gpus == [.G4]
+}
+
+test "JSON parsers reject malformed, incomplete, and oversized payloads" {
+    let bad1 = try parse_assign_step(")]}'\n{}", .T4, .Standard)
+    assert bad1.is_err()
+
+    let bad2 = try parse_post_assign_response("not-json", .T4, .Standard)
+    assert bad2.is_err()
+
+    let bad3 = try parse_assignments_response(")]}'\n{\"assignments\":[{\"accelerator\":\"T4\"}]}")
+    assert bad3.is_err()
+
+    // Reject payload exceeding MAX_RESPONSE_BYTES.
+    let big = std.bytes.Bytes.with_capacity(MAX_RESPONSE_BYTES + 16)
+    for _ in 0..(MAX_RESPONSE_BYTES + 1) {
+        big.push_byte(' ')
+    }
+    let big_str = big.into_str_lossy()
+    let bad4 = try parse_assignments_response(big_str)
+    assert bad4.is_err()
+}
+
+test "compute_backoff_ms doubles exponentially and caps at max_backoff_ms" {
+    let cfg = RetryConfig.default().with_initial_backoff_ms(500).with_max_backoff_ms(3000)
+    assert compute_backoff_ms(1, cfg) == 500
+    assert compute_backoff_ms(2, cfg) == 1000
+    assert compute_backoff_ms(3, cfg) == 2000
+    assert compute_backoff_ms(4, cfg) == 3000
+    assert compute_backoff_ms(10, cfg) == 3000
+
+    let zero_cfg = cfg.with_initial_backoff_ms(0)
+    assert compute_backoff_ms(1, zero_cfg) == 0
+}
+
+test "scenario 1a: happy path allocates via direct POST with zero sleeps" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "xsrf-1" })
+    st.push_post_ok(sample_live("m-s-l4-happy", .L4, .DirectPost))
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+    let sleeps = Shared.new_mutex(SleepLog.new())
+    defer Shared.release_mutex(move sleeps)
+
+    let req = AssignRequest.new("nbh-happy", .L4)
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Recording(sleeps.share()),
+    } {
+        assign_resilient(req, RetryConfig.default())?
+    }
+
+    assert assigned.endpoint == "m-s-l4-happy"
+    assert assigned.accelerator == .L4
+    assert assigned.shape == .HighRam
+    assert assigned.source == .DirectPost
+    assert !assigned.is_reconciled()
+
+    let call_check = state.with_mutex { s =>
+        assert count_post_calls(s.calls) == 1
+        assert all_assign_calls_keep_nbh(s.calls, "nbh-happy")
+        // Verify shape was auto-resolved to HighRam before transport calls.
+        match s.calls[2] {
+            .PostAssign { req: sent, xsrf_token } => {
+                sent.shape == .HighRam && xsrf_token == "xsrf-1"
+            }
+            _ => false
+        }
+    }
+    assert call_check
+
+    let sleep_count = sleeps.with_mutex { l => l.durations_ms.len() }
+    assert sleep_count == 0
+}
+
+test "scenario 1b: already assigned on initial GET returns without POST" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.AlreadyAssigned(sample_live("m-s-existing", .T4, .AlreadyAssigned)))
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Noop,
+    } {
+        assign_resilient(AssignRequest.new("nbh-existing", .T4), RetryConfig.default())?
+    }
+
+    assert assigned.endpoint == "m-s-existing"
+    assert assigned.source == .AlreadyAssigned
+    assert !assigned.is_reconciled()
+
+    let posts = state.with_mutex { s => count_post_calls(s.calls) }
+    assert posts == 0
+}
+
+test "scenario 2: 503 timeout reconciles newly provisioned VM via list_assignments (issue #398)" {
+    let old_t4 = ListedAssignment { endpoint: "m-s-old-t4", accelerator: .T4, variant: .Gpu, shape: .Standard }
+    let other_h100 = ListedAssignment { endpoint: "m-s-other-h100", accelerator: .H100, variant: .Gpu, shape: .HighRam }
+    let new_t4 = ListedAssignment { endpoint: "m-s-new-t4-398", accelerator: .T4, variant: .Gpu, shape: .Standard }
+
+    let st = FakeTransportState.new()
+    // Initial baseline has old_t4 already running.
+    st.push_list_ok([old_t4.clone()])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "xsrf-398" })
+    // 30s proxy timeout -> 503 even though backend actually provisioned m-s-new-t4-398.
+    st.push_post_err(.HttpStatus { status: 503, body: "upstream request timeout" })
+    // First reconciliation poll sees old_t4 (ignored: in baseline), other_h100 (ignored: wrong accelerator),
+    // and new_t4 (adopted immediately!).
+    st.push_list_ok([old_t4, other_h100, new_t4])
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+    let sleeps = Shared.new_mutex(SleepLog.new())
+    defer Shared.release_mutex(move sleeps)
+
+    let cfg = RetryConfig.default().with_initial_backoff_ms(1000).with_reconcile_polls_per_backoff(2)
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Recording(sleeps.share()),
+    } {
+        assign_resilient(AssignRequest.new("nbh-398", .T4), cfg)?
+    }
+
+    assert assigned.endpoint == "m-s-new-t4-398"
+    assert assigned.accelerator == .T4
+    assert assigned.source == .ReconciledByList
+    assert assigned.is_reconciled()
+
+    // Must never issue a second POST or orphan a second GPU.
+    let ok_calls = state.with_mutex { s =>
+        count_post_calls(s.calls) == 1 && count_list_calls(s.calls) == 2 && all_assign_calls_keep_nbh(s.calls, "nbh-398")
+    }
+    assert ok_calls
+
+    // Adopted on poll 0 (500ms), without sleeping the second half of the 1000ms backoff.
+    let recorded_sleeps = sleeps.with_mutex { l => l.durations_ms.clone() }
+    assert recorded_sleeps == [500]
+}
+
+test "scenario 3: ConnectionDropped reconciles via GET /tun/m/assign with same nbh (issue #390)" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "xsrf-390" })
+    st.push_post_err(.ConnectionDropped { message: "RemoteDisconnected: Remote end closed connection" })
+    // Reconciliation poll: list_assignments has not caught up yet, but GET with same nbh returns the live VM!
+    st.push_list_ok([])
+    st.push_get_ok(.AlreadyAssigned(sample_live("m-s-a100-390", .A100, .AlreadyAssigned)))
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let cfg = RetryConfig.default().with_initial_backoff_ms(200).with_reconcile_polls_per_backoff(2)
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Noop,
+    } {
+        assign_resilient(AssignRequest.new("nbh-390", .A100), cfg)?
+    }
+
+    assert assigned.endpoint == "m-s-a100-390"
+    assert assigned.accelerator == .A100
+    assert assigned.source == .ReconciledByGet
+    assert assigned.is_reconciled()
+    assert assigned.runtime_proxy_info.is_some()
+
+    let ok_calls = state.with_mutex { s =>
+        count_post_calls(s.calls) == 1 && all_assign_calls_keep_nbh(s.calls, "nbh-390")
+    }
+    assert ok_calls
+}
+
+test "scenario 4a: 503 then 412 performs late reconciliation and adopts delayed VM" {
+    let delayed_vm = ListedAssignment { endpoint: "m-s-delayed-l4", accelerator: .L4, variant: .Gpu, shape: .HighRam }
+
+    let st = FakeTransportState.new()
+    // Baseline empty.
+    st.push_list_ok([])
+    // Initial GET -> token 1.
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-1" })
+    // Attempt 1 POST -> 503 timeout (VM still booting in backend).
+    st.push_post_err(.HttpStatus { status: 503, body: "503 proxy timeout" })
+    // Backoff poll (1 poll): VM still not visible; GET refreshes token to tok-2.
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-2" })
+    // Attempt 2 POST with refreshed tok-2 -> 412 because Attempt 1 just finished!
+    st.push_post_err(.HttpStatus { status: 412, body: "Precondition Failed: too many assignments" })
+    // Late 412 reconciliation sees the delayed VM and adopts it!
+    st.push_list_ok([delayed_vm])
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let cfg = RetryConfig.default()
+        .with_max_attempts(3)
+        .with_initial_backoff_ms(400)
+        .with_reconcile_polls_per_backoff(1)
+        .with_late_412_reconcile_polls(2)
+
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Noop,
+    } {
+        assign_resilient(AssignRequest.new("nbh-late-412", .L4), cfg)?
+    }
+
+    assert assigned.endpoint == "m-s-delayed-l4"
+    assert assigned.accelerator == .L4
+    assert assigned.source == .ReconciledByList
+    assert assigned.is_reconciled()
+
+    // Verify Attempt 2 reused the exact same nbh AND used the refreshed xsrf token tok-2.
+    let second_post_ok = state.with_mutex { s =>
+        let saw_tok2 = false
+        for c in s.calls {
+            if c is .PostAssign { xsrf_token: "tok-2", .. } {
+                saw_tok2 = true
+            }
+        }
+        saw_tok2 && count_post_calls(s.calls) == 2 && all_assign_calls_keep_nbh(s.calls, "nbh-late-412")
+    }
+    assert second_post_ok
+}
+
+test "scenario 4b: 503 then 412 fails with TooManyAssignments when late reconcile finds nothing" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-1" })
+    st.push_post_err(.HttpStatus { status: 503, body: "timeout" })
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-2" })
+    st.push_post_err(.HttpStatus { status: 412, body: "quota limit reached" })
+    // Late 412 reconciliation finds nothing.
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-3" })
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let cfg = RetryConfig.default()
+        .with_max_attempts(3)
+        .with_initial_backoff_ms(100)
+        .with_reconcile_polls_per_backoff(1)
+        .with_late_412_reconcile_polls(1)
+
+    let res = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Noop,
+    } {
+        try assign_resilient(AssignRequest.new("nbh-412-empty", .T4), cfg)
+    }
+
+    assert res == .Err(.TooManyAssignments { status: 412, detail: "quota limit reached" })
+}
+
+test "scenario 5: immediate 412 fails immediately with TooManyAssignments without reconciliation" {
+    let existing = ListedAssignment { endpoint: "m-s-existing", accelerator: .T4, variant: .Gpu, shape: .Standard }
+
+    let st = FakeTransportState.new()
+    st.push_list_ok([existing])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-imm" })
+    st.push_post_err(.HttpStatus { status: 412, body: "too many active assignments" })
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+    let sleeps = Shared.new_mutex(SleepLog.new())
+    defer Shared.release_mutex(move sleeps)
+
+    let res = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Recording(sleeps.share()),
+    } {
+        try assign_resilient(AssignRequest.new("nbh-imm-412", .T4), RetryConfig.default())
+    }
+
+    assert res == .Err(.TooManyAssignments { status: 412, detail: "too many active assignments" })
+
+    // Only the initial baseline list_assignments call occurred; no reconciliation poll, no sleeps.
+    let list_calls = state.with_mutex { s => count_list_calls(s.calls) }
+    let sleep_calls = sleeps.with_mutex { l => l.durations_ms.len() }
+    assert list_calls == 1
+    assert sleep_calls == 0
+}
+
+test "scenario 6a: SslOrProxy fails fast with FatalTransport and zero retries" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-ssl" })
+    st.push_post_err(.SslOrProxy { message: "TLS certificate verify failed" })
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+    let sleeps = Shared.new_mutex(SleepLog.new())
+    defer Shared.release_mutex(move sleeps)
+
+    let res = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Recording(sleeps.share()),
+    } {
+        try assign_resilient(AssignRequest.new("nbh-ssl", .H100), RetryConfig.default())
+    }
+
+    assert res == .Err(.FatalTransport(.SslOrProxy { message: "TLS certificate verify failed" }))
+    let posts = state.with_mutex { s => count_post_calls(s.calls) }
+    let sleep_calls = sleeps.with_mutex { l => l.durations_ms.len() }
+    assert posts == 1
+    assert sleep_calls == 0
+}
+
+test "scenario 6b: HTTP 400 fails fast with NotEntitled and zero retries" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-400" })
+    st.push_post_err(.HttpStatus { status: 400, body: "accelerator H100 not available on tier" })
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+    let sleeps = Shared.new_mutex(SleepLog.new())
+    defer Shared.release_mutex(move sleeps)
+
+    let res = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Recording(sleeps.share()),
+    } {
+        try assign_resilient(AssignRequest.new("nbh-400", .H100), RetryConfig.default())
+    }
+
+    assert res == .Err(.NotEntitled { status: 400, detail: "accelerator H100 not available on tier" })
+    let posts = state.with_mutex { s => count_post_calls(s.calls) }
+    let sleep_calls = sleeps.with_mutex { l => l.durations_ms.len() }
+    assert posts == 1
+    assert sleep_calls == 0
+}
+
+test "transient ReadTimeout exhausts max_attempts with exponential backoff and preserves nbh" {
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-1" })
+
+    // 3 attempts all hit ReadTimeout; each backoff poll finds nothing.
+    for _ in 0..3 {
+        st.push_post_err(.ReadTimeout { message: "socket read timed out" })
+        st.push_list_ok([])
+        st.push_get_ok(.TokenNeeded { xsrf_token: "tok-next" })
+    }
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+    let sleeps = Shared.new_mutex(SleepLog.new())
+    defer Shared.release_mutex(move sleeps)
+
+    let cfg = RetryConfig.default()
+        .with_max_attempts(3)
+        .with_initial_backoff_ms(100)
+        .with_max_backoff_ms(1000)
+        .with_reconcile_polls_per_backoff(1)
+
+    let res = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Recording(sleeps.share()),
+    } {
+        try assign_resilient(AssignRequest.new("nbh-exhaust", .A100), cfg)
+    }
+
+    assert res == .Err(.TransientExhausted {
+        attempts: 3
+        last_error: .ReadTimeout { message: "socket read timed out" }
+    })
+
+    let recorded_sleeps = sleeps.with_mutex { l => l.durations_ms.clone() }
+    assert recorded_sleeps == [100, 200, 400]
+
+    let ok_calls = state.with_mutex { s =>
+        count_post_calls(s.calls) == 3 && all_assign_calls_keep_nbh(s.calls, "nbh-exhaust")
+    }
+    assert ok_calls
+}
+
+test "unassign_endpoint and ccu_info round-trip through ColabTransport.Fake" {
+    let st = FakeTransportState.new()
+    st.push_unassign_ok()
+    st.push_ccu_ok(CcuInfo {
+        current_balance: 50.0
+        consumption_rate_hourly: 1.5
+        assignments_count: 1
+        eligible_gpus: [.T4, .L4]
+        ineligible_gpus: [.H100]
+    })
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let info = provide {
+        ColabTransport.Fake(state.share()),
+    } {
+        unassign_endpoint("m-s-done", 0)?
+        ColabTransport.ccu_info(0)?
+    }
+
+    assert info.current_balance == 50.0
+    assert info.assignments_count == 1
+    let recorded = state.with_mutex { s => s.calls.clone() }
+    assert recorded.len() == 2
+    assert recorded[0] == .Unassign { endpoint: "m-s-done", authuser: 0 }
+    assert recorded[1] == .CcuInfo { authuser: 0 }
+}
+
+test "all Accelerator, Variant, and Shape API strings round-trip cleanly" {
+    let accs: Vec<Accelerator> = [.None, .T4, .L4, .G4, .A100, .H100, .V5E1, .V6E1]
+    for a in accs {
+        let s = a.as_api_str()
+        assert Accelerator.from_api_str(s) == .Some(a)
+    }
+    assert Accelerator.from_api_str("  v5e1 ") == .Some(.V5E1)
+    assert Accelerator.from_api_str("unknown-gpu") == .None
+
+    assert Variant.from_api_str(Variant.Default.as_api_str()) == .Some(.Default)
+    assert Variant.from_api_str(Variant.Gpu.as_api_str()) == .Some(.Gpu)
+    assert Variant.from_api_str(Variant.Tpu.as_api_str()) == .Some(.Tpu)
+    assert Shape.from_api_str(Shape.Standard.as_query_str()) == .Some(.Standard)
+    assert Shape.from_api_str(Shape.HighRam.as_query_str()) == .Some(.HighRam)
+}
+
+test "HTTP 502/504 trigger active reconciliation and survive transient poll blips" {
+    let new_vm = ListedAssignment { endpoint: "m-s-504-recovered", accelerator: .G4, variant: .Gpu, shape: .Standard }
+
+    let st = FakeTransportState.new()
+    st.push_list_ok([])
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-504" })
+    st.push_post_err(.HttpStatus { status: 504, body: "gateway timeout" })
+    // Poll 0: both list and get hit transient blips.
+    st.push_list_err(.HttpStatus { status: 502, body: "bad gateway" })
+    st.push_get_err(.ReadTimeout { message: "poll read timeout" })
+    // Poll 1: list succeeds with the newly provisioned G4 VM.
+    st.push_list_ok([new_vm])
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let cfg = RetryConfig.default()
+        .with_initial_backoff_ms(200)
+        .with_reconcile_polls_per_backoff(2)
+
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Noop,
+    } {
+        assign_resilient(AssignRequest.new("nbh-504", .G4), cfg)?
+    }
+
+    assert assigned.endpoint == "m-s-504-recovered"
+    assert assigned.accelerator == .G4
+    assert assigned.source == .ReconciledByList
+}
+
+test "unavailable baseline skips list diff and still reconciles via GET same nbh" {
+    let st = FakeTransportState.new()
+    // Baseline list_assignments fails transiently -> BaselineSnapshot.Unavailable.
+    st.push_list_err(.HttpStatus { status: 503, body: "temporary outage" })
+    st.push_get_ok(.TokenNeeded { xsrf_token: "tok-nobase" })
+    st.push_post_err(.HttpStatus { status: 502, body: "bad gateway" })
+    // Reconciliation skips list_assignments and calls get_assign(same_nbh) directly.
+    st.push_get_ok(.AlreadyAssigned(sample_live("m-s-via-get", .V5E1, .AlreadyAssigned)))
+
+    let state = Shared.new_mutex(move st)
+    defer Shared.release_mutex(move state)
+
+    let assigned = provide {
+        ColabTransport.Fake(state.share()),
+        Sleeper.Noop,
+    } {
+        assign_resilient(AssignRequest.new("nbh-nobase", .V5E1), RetryConfig.default())?
+    }
+
+    assert assigned.endpoint == "m-s-via-get"
+    assert assigned.source == .ReconciledByGet
+    let list_calls = state.with_mutex { s => count_list_calls(s.calls) }
+    assert list_calls == 1
+}
+
+test "HTTP 403 maps to NotEntitled and HTTP 500 maps to FatalTransport immediately" {
+    let st1 = FakeTransportState.new()
+    st1.push_list_ok([])
+    st1.push_get_ok(.TokenNeeded { xsrf_token: "tok-403" })
+    st1.push_post_err(.HttpStatus { status: 403, body: "forbidden" })
+    let s1 = Shared.new_mutex(move st1)
+    defer Shared.release_mutex(move s1)
+
+    let r1 = provide {
+        ColabTransport.Fake(s1.share()),
+        Sleeper.Noop,
+    } {
+        try assign_resilient(AssignRequest.new("nbh-403", .A100), RetryConfig.default())
+    }
+    assert r1 == .Err(.NotEntitled { status: 403, detail: "forbidden" })
+
+    let st2 = FakeTransportState.new()
+    st2.push_list_ok([])
+    st2.push_get_ok(.TokenNeeded { xsrf_token: "tok-500" })
+    st2.push_post_err(.HttpStatus { status: 500, body: "internal server error" })
+    let s2 = Shared.new_mutex(move st2)
+    defer Shared.release_mutex(move s2)
+
+    let r2 = provide {
+        ColabTransport.Fake(s2.share()),
+        Sleeper.Noop,
+    } {
+        try assign_resilient(AssignRequest.new("nbh-500", .A100), RetryConfig.default())
+    }
+    assert r2 == .Err(.FatalTransport(.HttpStatus { status: 500, body: "internal server error" }))
+}

@@ -1,0 +1,428 @@
+namespace tarmac
+
+/// Default Google Colab backend origin.
+pub const DEFAULT_COLAB_BASE_URL: str = "https://colab.research.google.com"
+
+/// Upper bound (1 MiB) on untrusted JSON payloads accepted by the response parsers.
+pub const MAX_RESPONSE_BYTES: u64 = 1_048_576
+
+/// Strips Google's anti-XSSI prefix (`)]}'\n`, `)]}'\r\n`, or bare `)]}'`) from a response body.
+pub fn strip_xssi_prefix(raw: str) -> str {
+    if raw.starts_with(")]}'\r\n") {
+        raw[6..raw.len()].clone()
+    } else if raw.starts_with(")]}'\n") {
+        raw[5..raw.len()].clone()
+    } else if raw.starts_with(")]}'") {
+        raw[4..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+/// Resolves the effective VM memory shape for `accelerator`.
+///
+/// Colab mandates high-RAM (`shape=hm`) for `L4`, `V5E1`, and `V6E1` runtimes regardless of
+/// whether the caller asked for `.Standard`.
+pub fn resolve_shape(accelerator: Accelerator, requested: Shape) -> Shape {
+    if accelerator.requires_high_ram() {
+        .HighRam
+    } else {
+        requested
+    }
+}
+
+/// Builds the full `/tun/m/assign` URL for `req`, applying `resolve_shape` and query encoding.
+pub fn build_assign_url(base_url: str, req: AssignRequest) -> str {
+    let base = trim_trailing_slash(base_url)
+    let effective_shape = resolve_shape(req.accelerator, req.shape)
+    let variant = req.accelerator.variant()
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(base)
+    out.push_str("/tun/m/assign?nbh=")
+    push_percent_encoded(mut out, req.nbh)
+    out.push_str("&authuser=")
+    out.push_u64(req.authuser)
+    if variant != .Default {
+        out.push_str("&variant=")
+        out.push_str(variant.as_api_str())
+    }
+    if req.accelerator != .None {
+        out.push_str("&accelerator=")
+        out.push_str(req.accelerator.as_api_str())
+    }
+    if effective_shape == .HighRam {
+        out.push_str("&shape=")
+        out.push_str(effective_shape.as_query_str())
+    }
+    if !req.version.is_empty() {
+        out.push_str("&version=")
+        push_percent_encoded(mut out, req.version)
+    }
+    out.into_str_lossy()
+}
+
+/// Builds the `/tun/m/assignments` listing URL.
+pub fn build_assignments_url(base_url: str, authuser: u64) -> str {
+    let base = trim_trailing_slash(base_url)
+    "$base/tun/m/assignments?authuser=$authuser"
+}
+
+/// Builds the `/tun/m/unassign/{endpoint}` URL.
+pub fn build_unassign_url(base_url: str, endpoint: str, authuser: u64) -> str {
+    let base = trim_trailing_slash(base_url)
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str(base)
+    out.push_str("/tun/m/unassign/")
+    push_percent_encoded(mut out, endpoint)
+    out.push_str("?authuser=")
+    out.push_u64(authuser)
+    out.into_str_lossy()
+}
+
+/// Builds the `/tun/m/ccu-info` URL.
+pub fn build_ccu_info_url(base_url: str, authuser: u64) -> str {
+    let base = trim_trailing_slash(base_url)
+    "$base/tun/m/ccu-info?authuser=$authuser"
+}
+
+/// Parses a `GET /tun/m/assign` response (stripping any XSSI prefix) into an `AssignStep`.
+pub fn parse_assign_step(
+    raw: str
+    fallback_acc: Accelerator
+    fallback_shape: Shape
+) -> AssignStep fails { TransportError } {
+    let cleaned = prepare_json_payload(raw)?
+    let bytes = std.bytes.of_str(cleaned)
+    let cur = std.json.Cursor.new(bytes)
+    let endpoint_opt = read_opt_str(cur, "endpoint")?
+    if endpoint_opt is .Some(ep) && !ep.is_empty() {
+        let live = parse_live_assignment_cursor(cur, move ep, fallback_acc, fallback_shape, .AlreadyAssigned)?
+        return .AlreadyAssigned(live)
+    }
+    let token_opt = read_opt_str(cur, "token")?
+    if token_opt is .Some(xsrf_token) && !xsrf_token.is_empty() {
+        return .TokenNeeded { xsrf_token }
+    }
+    fail TransportError.Parse { message: "assign GET payload contained neither endpoint nor token" }
+}
+
+/// Parses a `POST /tun/m/assign` response (stripping any XSSI prefix) into a `LiveAssignment`.
+pub fn parse_post_assign_response(
+    raw: str
+    fallback_acc: Accelerator
+    fallback_shape: Shape
+) -> LiveAssignment fails { TransportError } {
+    let cleaned = prepare_json_payload(raw)?
+    let bytes = std.bytes.of_str(cleaned)
+    let cur = std.json.Cursor.new(bytes)
+    let endpoint_opt = read_opt_str(cur, "endpoint")?
+    let .Some(ep) = endpoint_opt else {
+        fail TransportError.Parse { message: "assign POST payload missing endpoint" }
+    }
+    if ep.is_empty() {
+        fail TransportError.Parse { message: "assign POST payload had empty endpoint" }
+    }
+    parse_live_assignment_cursor(cur, move ep, fallback_acc, fallback_shape, .DirectPost)?
+}
+
+/// Parses a `GET /tun/m/assignments` response (either `{"assignments": [...]}` or `[...]`).
+pub fn parse_assignments_response(raw: str) -> Vec<ListedAssignment> fails { TransportError } {
+    let cleaned = prepare_json_payload(raw)?
+    let bytes = std.bytes.of_str(cleaned)
+    let root = std.json.Cursor.new(bytes)
+    let kind = try { root.kind()? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid JSON in assignments response" }
+    }
+    let arr_cur = match kind {
+        .Array => root
+        .Object => {
+            let field_opt = try { root.opt_field("assignments")? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "malformed assignments object" }
+            }
+            let .Some(c) = field_opt else {
+                return []
+            }
+            c
+        }
+        _ => fail TransportError.Parse { message: "assignments response must be JSON array or object" }
+    }
+
+    let out: Vec<ListedAssignment> = []
+    let mut_arr = arr_cur
+    loop {
+        let next_opt = try { mut_arr.next_elem()? } catch {
+            std.json.Bad { .. } => fail TransportError.Parse { message: "malformed element in assignments array" }
+        }
+        let .Some(elem) = next_opt else { break }
+        let ep_opt = read_opt_str(elem, "endpoint")?
+        let .Some(endpoint) = ep_opt else {
+            fail TransportError.Parse { message: "listed assignment missing endpoint" }
+        }
+        if endpoint.is_empty() {
+            fail TransportError.Parse { message: "listed assignment had empty endpoint" }
+        }
+        let accelerator = parse_opt_accelerator(elem, .None)?
+        let variant = parse_opt_variant(elem, accelerator.variant())?
+        let shape = parse_opt_shape(elem, resolve_shape(accelerator, .Standard))?
+        out.push(ListedAssignment { endpoint, accelerator, variant, shape })
+    }
+    out
+}
+
+/// Parses a `GET /tun/m/ccu-info` response (stripping any XSSI prefix) into `CcuInfo`.
+pub fn parse_ccu_info_response(raw: str) -> CcuInfo fails { TransportError } {
+    let cleaned = prepare_json_payload(raw)?
+    let bytes = std.bytes.of_str(cleaned)
+    let root = std.json.Cursor.new(bytes)
+    let current_balance = try { root.f64_or("currentBalance", 0.0)? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid currentBalance in ccu-info" }
+    }
+    let consumption_rate_hourly = try { root.f64_or("consumptionRateHourly", 0.0)? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid consumptionRateHourly in ccu-info" }
+    }
+    let assignments_count = read_opt_u64_flexible(root, "assignmentsCount")? ?? 0
+    let eligible_gpus = parse_accelerator_list(root, "eligibleGpus")?
+    let ineligible_gpus = parse_accelerator_list(root, "ineligibleGpus")?
+    CcuInfo {
+        current_balance
+        consumption_rate_hourly
+        assignments_count
+        eligible_gpus
+        ineligible_gpus
+    }
+}
+
+priv fn prepare_json_payload(raw: str) -> str fails { TransportError } {
+    if raw.len() > MAX_RESPONSE_BYTES {
+        fail TransportError.Parse { message: "response payload exceeds MAX_RESPONSE_BYTES" }
+    }
+    let cleaned = strip_xssi_prefix(raw)
+    if cleaned.trim().is_empty() {
+        fail TransportError.Parse { message: "empty JSON payload" }
+    }
+    cleaned
+}
+
+priv fn parse_live_assignment_cursor(
+    cur: std.json.Cursor
+    move endpoint: str
+    fallback_acc: Accelerator
+    fallback_shape: Shape
+    source: AcquisitionSource
+) -> LiveAssignment fails { TransportError } {
+    let accelerator = parse_opt_accelerator(cur, fallback_acc)?
+    let variant = parse_opt_variant(cur, accelerator.variant())?
+    let shape = parse_opt_shape(cur, resolve_shape(accelerator, fallback_shape))?
+    let outcome = read_opt_u64_flexible(cur, "outcome")?
+    let proxy_opt = try { cur.opt_field("runtimeProxyInfo")? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid runtimeProxyInfo field" }
+    }
+    let runtime_proxy_info: Option<RuntimeProxyInfo> = if proxy_opt is .Some(pc) {
+        let tok_opt = read_opt_str(pc, "token")?
+        let .Some(token) = tok_opt else {
+            fail TransportError.Parse { message: "runtimeProxyInfo missing token" }
+        }
+        let url_opt = read_opt_str(pc, "url")?
+        let .Some(url) = url_opt else {
+            fail TransportError.Parse { message: "runtimeProxyInfo missing url" }
+        }
+        let expires = read_opt_u64_flexible(pc, "tokenExpiresInSeconds")? ?? 0
+        .Some(RuntimeProxyInfo {
+            token
+            token_expires_in_seconds: expires
+            url
+        })
+    } else {
+        .None
+    }
+    LiveAssignment {
+        endpoint
+        accelerator
+        variant
+        shape
+        runtime_proxy_info
+        outcome
+        source
+    }
+}
+
+priv fn parse_opt_accelerator(cur: std.json.Cursor, fallback: Accelerator) -> Accelerator fails { TransportError } {
+    let acc_opt = read_opt_str(cur, "accelerator")?
+    let .Some(raw) = acc_opt else { return fallback }
+    if raw.trim().is_empty() {
+        return fallback
+    }
+    let .Some(parsed) = Accelerator.from_api_str(raw) else {
+        fail TransportError.Parse { message: "unknown accelerator: $raw" }
+    }
+    parsed
+}
+
+priv fn parse_opt_variant(cur: std.json.Cursor, fallback: Variant) -> Variant fails { TransportError } {
+    let field_opt = try { cur.opt_field("variant")? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid variant field" }
+    }
+    let .Some(vc) = field_opt else { return fallback }
+    let kind = try { vc.kind()? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid variant value" }
+    }
+    match kind {
+        .Str => {
+            let s = try { vc.as_str()? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "invalid variant string" }
+            }
+            if s.trim().is_empty() {
+                return fallback
+            }
+            let .Some(v) = Variant.from_api_str(s) else {
+                fail TransportError.Parse { message: "unknown variant: $s" }
+            }
+            v
+        }
+        .Number => {
+            let code = try { vc.as_u64()? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "invalid numeric variant" }
+            }
+            match code {
+                0 => .Default
+                1 => .Gpu
+                2 => .Tpu
+                _ => fail TransportError.Parse { message: "unknown numeric variant: $code" }
+            }
+        }
+        _ => fail TransportError.Parse { message: "variant must be string or integer" }
+    }
+}
+
+priv fn parse_opt_shape(cur: std.json.Cursor, fallback: Shape) -> Shape fails { TransportError } {
+    let shape_field = try { cur.opt_field("shape")? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid shape field" }
+    }
+    let chosen: Option<std.json.Cursor> = if shape_field is .Some(sc) {
+        .Some(sc)
+    } else {
+        try { cur.opt_field("machineShape")? } catch {
+            std.json.Bad { .. } => fail TransportError.Parse { message: "invalid machineShape field" }
+        }
+    }
+    let .Some(sc) = chosen else { return fallback }
+    let kind = try { sc.kind()? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid shape value" }
+    }
+    match kind {
+        .Str => {
+            let s = try { sc.as_str()? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "invalid shape string" }
+            }
+            if s.trim().is_empty() {
+                return fallback
+            }
+            let .Some(sh) = Shape.from_api_str(s) else {
+                fail TransportError.Parse { message: "unknown shape: $s" }
+            }
+            sh
+        }
+        .Number => {
+            let code = try { sc.as_u64()? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "invalid numeric shape" }
+            }
+            match code {
+                0 => .Standard
+                1 => .HighRam
+                _ => fail TransportError.Parse { message: "unknown numeric shape: $code" }
+            }
+        }
+        _ => fail TransportError.Parse { message: "shape must be string or integer" }
+    }
+}
+
+priv fn parse_accelerator_list(root: std.json.Cursor, key: str) -> Vec<Accelerator> fails { TransportError } {
+    let field_opt = try { root.opt_field(key)? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid $key field" }
+    }
+    let .Some(arr) = field_opt else { return [] }
+    let out: Vec<Accelerator> = []
+    let mut_arr = arr
+    loop {
+        let next_opt = try { mut_arr.next_elem()? } catch {
+            std.json.Bad { .. } => fail TransportError.Parse { message: "malformed element in $key" }
+        }
+        let .Some(elem) = next_opt else { break }
+        let s = try { elem.as_str()? } catch {
+            std.json.Bad { .. } => fail TransportError.Parse { message: "non-string element in $key" }
+        }
+        if Accelerator.from_api_str(s) is .Some(acc) {
+            out.push(acc)
+        }
+    }
+    out
+}
+
+priv fn read_opt_str(cur: std.json.Cursor, key: str) -> Option<str> fails { TransportError } {
+    try { cur.opt_str(key)? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid string field $key" }
+    }
+}
+
+priv fn read_opt_u64_flexible(cur: std.json.Cursor, key: str) -> Option<u64> fails { TransportError } {
+    let field_opt = try { cur.opt_field(key)? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid field $key" }
+    }
+    let .Some(fc) = field_opt else { return .None }
+    let kind = try { fc.kind()? } catch {
+        std.json.Bad { .. } => fail TransportError.Parse { message: "invalid value for $key" }
+    }
+    match kind {
+        .Number => {
+            let v = try { fc.as_u64()? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "invalid integer for $key" }
+            }
+            .Some(v)
+        }
+        .Str => {
+            let s = try { fc.as_str()? } catch {
+                std.json.Bad { .. } => fail TransportError.Parse { message: "invalid string integer for $key" }
+            }
+            let v = try { std.num.parse_u64(s.trim())? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail TransportError.Parse { message: "invalid numeric string for $key" }
+            }
+            .Some(v)
+        }
+        _ => fail TransportError.Parse { message: "expected integer or numeric string for $key" }
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn push_percent_encoded(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved_uri_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper(b >> 4))
+            out.push_byte(hex_digit_upper(b & 15))
+        }
+    }
+}

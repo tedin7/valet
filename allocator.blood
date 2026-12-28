@@ -1,0 +1,322 @@
+namespace tarmac
+
+/// Tracks whether a `POST /tun/m/assign` may already be provisioning a VM on the backend.
+@derive(Copy, Eq, Show)
+priv enum PostFlightState {
+    NeverSubmitted
+    UncertainInFlight
+}
+
+/// Captures whether we successfully snapshotted active endpoints before calling `/assign`.
+priv enum BaselineSnapshot {
+    Known(Vec<str>)
+    Unavailable
+}
+
+/// Outcome of a single active-reconciliation probe.
+priv enum ReconcileOutcome {
+    Adopted(LiveAssignment)
+    NotYetVisible { refreshed_token: Option<str> }
+}
+
+/// Computes bounded exponential backoff in milliseconds for 1-indexed `attempt`.
+pub fn compute_backoff_ms(attempt: u64, config: RetryConfig) -> u64 {
+    if config.initial_backoff_ms == 0 || config.max_backoff_ms == 0 {
+        return 0
+    }
+    let delay = config.initial_backoff_ms
+    let steps = if attempt > 1 { attempt - 1 } else { 0 }
+    for _ in 0..steps {
+        if delay >= config.max_backoff_ms {
+            return config.max_backoff_ms
+        }
+        let doubled = if delay > config.max_backoff_ms / 2 {
+            config.max_backoff_ms
+        } else {
+            delay * 2
+        }
+        delay = doubled
+    }
+    if delay > config.max_backoff_ms {
+        config.max_backoff_ms
+    } else {
+        delay
+    }
+}
+
+/// Allocates a Google Colab runtime with active reconciliation to prevent orphaned GPUs.
+///
+/// Protocol:
+/// 1. Snapshots existing endpoints via `list_assignments(req.authuser)`.
+/// 2. Calls `get_assign(req)` using the caller's exact `nbh`. If already assigned, returns it.
+/// 3. Loops `post_assign(req, xsrf_token)` with exponential backoff, never mutating `nbh`.
+/// 4. On transient errors (`HTTP 502/503/504`, `ReadTimeout`, `ConnectionDropped`), actively
+///    polls both `list_assignments()` (diffing against baseline endpoints and matching
+///    `req.accelerator`) and `get_assign(req)` during the backoff window, adopting any newly
+///    provisioned VM immediately.
+/// 5. On `HTTP 412`, if an earlier POST was uncertain, performs late reconciliation before
+///    failing with `AssignError.TooManyAssignments`; an immediate 412 fails at once.
+/// 6. On `SslOrProxy` or `HTTP 400/403`, fails immediately without retrying.
+pub fn assign_resilient(
+    req: AssignRequest
+    config: RetryConfig
+) -> LiveAssignment needs { ColabTransport, Sleeper } fails { AssignError } {
+    let effective_req = AssignRequest {
+        shape: resolve_shape(req.accelerator, req.shape)
+        ..req.clone()
+    }
+    let max_attempts = if config.max_attempts == 0 { 1 } else { config.max_attempts }
+
+    // 1. Snapshot baseline endpoints before attempting assignment.
+    let baseline = snapshot_baseline(effective_req.authuser)?
+
+    // 2. Initial GET /tun/m/assign with the exact notebook hash.
+    let xsrf_token = match fetch_initial_assign_step(effective_req, config, max_attempts)? {
+        .AlreadyAssigned(live) => {
+            return LiveAssignment { source: .AlreadyAssigned, ..live }
+        }
+        .TokenNeeded { xsrf_token } => xsrf_token
+    }
+
+    // 3. POST loop with active reconciliation across transient failures and delayed 412s.
+    let post_state: PostFlightState = .NeverSubmitted
+    let current_token = xsrf_token
+
+    for attempt in 1..=max_attempts {
+        let post_res = try ColabTransport.post_assign(effective_req, current_token)
+        match move post_res {
+            .Ok(live) => {
+                return LiveAssignment { source: .DirectPost, ..live }
+            }
+            .Err(err) => {
+                if err.is_transient() {
+                    post_state = .UncertainInFlight
+                    let backoff_ms = compute_backoff_ms(attempt, config)
+                    match reconcile_during_backoff(effective_req, baseline, backoff_ms, config)? {
+                        .Adopted(live) => return live
+                        .NotYetVisible { refreshed_token } => {
+                            if refreshed_token is .Some(tok) {
+                                current_token = tok
+                            }
+                        }
+                    }
+                    if attempt >= max_attempts {
+                        fail AssignError.TransientExhausted {
+                            attempts: attempt
+                            last_error: err
+                        }
+                    }
+                } else {
+                    if err is .HttpStatus { status: 412, body } {
+                        if post_state == .UncertainInFlight {
+                            if late_reconcile_after_412(effective_req, baseline, config)? is .Some(live) {
+                                return live
+                            }
+                        }
+                        fail AssignError.TooManyAssignments {
+                            status: 412
+                            detail: body.clone()
+                        }
+                    } else {
+                        fail classify_fatal_error(move err)
+                    }
+                }
+            }
+        }
+    }
+
+    fail AssignError.TransientExhausted {
+        attempts: max_attempts
+        last_error: .ReadTimeout { message: "assignment attempts exhausted" }
+    }
+}
+
+/// Safely releases a Colab assignment via `ColabTransport.unassign`.
+pub fn unassign_endpoint(
+    endpoint: str
+    authuser: u64
+) -> () needs { ColabTransport } fails { AssignError } {
+    let res = try ColabTransport.unassign(endpoint, authuser)
+    match move res {
+        .Ok(_) => ()
+        .Err(err) => fail classify_fatal_error(move err)
+    }
+}
+
+priv fn snapshot_baseline(authuser: u64) -> BaselineSnapshot needs { ColabTransport } fails { AssignError } {
+    let res = try ColabTransport.list_assignments(authuser)
+    match move res {
+        .Ok(items) => {
+            let endpoints: Vec<str> = [item.endpoint.clone() for item in items]
+            .Known(endpoints)
+        }
+        .Err(err) => {
+            if err.is_transient() {
+                .Unavailable
+            } else {
+                fail classify_fatal_error(move err)
+            }
+        }
+    }
+}
+
+priv fn fetch_initial_assign_step(
+    req: AssignRequest
+    config: RetryConfig
+    max_attempts: u64
+) -> AssignStep needs { ColabTransport, Sleeper } fails { AssignError } {
+    for attempt in 1..=max_attempts {
+        let res = try ColabTransport.get_assign(req)
+        match move res {
+            .Ok(step) => return step
+            .Err(err) => {
+                if err.is_transient() {
+                    if attempt >= max_attempts {
+                        fail AssignError.TransientExhausted {
+                            attempts: attempt
+                            last_error: err
+                        }
+                    }
+                    let delay = compute_backoff_ms(attempt, config)
+                    if delay > 0 {
+                        Sleeper.sleep_ms(delay)
+                    }
+                } else {
+                    fail classify_fatal_error(move err)
+                }
+            }
+        }
+    }
+    fail AssignError.TransientExhausted {
+        attempts: max_attempts
+        last_error: .ReadTimeout { message: "initial get_assign attempts exhausted" }
+    }
+}
+
+priv fn reconcile_during_backoff(
+    req: AssignRequest
+    baseline: BaselineSnapshot
+    backoff_ms: u64
+    config: RetryConfig
+) -> ReconcileOutcome needs { ColabTransport, Sleeper } fails { AssignError } {
+    let polls = if config.reconcile_polls_per_backoff == 0 { 1 } else { config.reconcile_polls_per_backoff }
+    let base_step = backoff_ms / polls
+    let remainder = backoff_ms % polls
+    let latest_token: Option<str> = .None
+
+    for poll in 0..polls {
+        let wait_ms = if poll == 0 { base_step + remainder } else { base_step }
+        if wait_ms > 0 {
+            Sleeper.sleep_ms(wait_ms)
+        }
+        match reconcile_once(req, baseline)? {
+            .Adopted(live) => return .Adopted(live)
+            .NotYetVisible { refreshed_token } => {
+                if refreshed_token is .Some(tok) {
+                    latest_token = .Some(tok)
+                }
+            }
+        }
+    }
+    .NotYetVisible { refreshed_token: latest_token }
+}
+
+priv fn late_reconcile_after_412(
+    req: AssignRequest
+    baseline: BaselineSnapshot
+    config: RetryConfig
+) -> Option<LiveAssignment> needs { ColabTransport, Sleeper } fails { AssignError } {
+    let polls = if config.late_412_reconcile_polls == 0 { 1 } else { config.late_412_reconcile_polls }
+    for poll in 0..polls {
+        if reconcile_once(req, baseline)? is .Adopted(live) {
+            return .Some(live)
+        }
+        if poll + 1 < polls && config.initial_backoff_ms > 0 {
+            Sleeper.sleep_ms(config.initial_backoff_ms)
+        }
+    }
+    .None
+}
+
+priv fn reconcile_once(
+    req: AssignRequest
+    baseline: BaselineSnapshot
+) -> ReconcileOutcome needs { ColabTransport } fails { AssignError } {
+    // Probe 1: diff /tun/m/assignments against pre-assign baseline endpoints.
+    if baseline is .Known(before_endpoints) {
+        let list_res = try ColabTransport.list_assignments(req.authuser)
+        match move list_res {
+            .Ok(items) => {
+                for item in items {
+                    if item.accelerator == req.accelerator && !contains_str(before_endpoints, item.endpoint) {
+                        return .Adopted(LiveAssignment {
+                            endpoint: item.endpoint.clone()
+                            accelerator: item.accelerator
+                            variant: item.variant
+                            shape: item.shape
+                            runtime_proxy_info: .None
+                            outcome: .None
+                            source: .ReconciledByList
+                        })
+                    }
+                }
+            }
+            .Err(err) => {
+                if !err.is_transient() {
+                    fail classify_fatal_error(move err)
+                }
+            }
+        }
+    }
+
+    // Probe 2: query GET /tun/m/assign with the exact same nbh.
+    let get_res = try ColabTransport.get_assign(req)
+    match move get_res {
+        .Ok(step) => match move step {
+            .AlreadyAssigned(live) => {
+                .Adopted(LiveAssignment { source: .ReconciledByGet, ..live })
+            }
+            .TokenNeeded { xsrf_token } => {
+                .NotYetVisible { refreshed_token: .Some(xsrf_token) }
+            }
+        }
+        .Err(err) => {
+            if err.is_transient() {
+                .NotYetVisible { refreshed_token: .None }
+            } else {
+                fail classify_fatal_error(move err)
+            }
+        }
+    }
+}
+
+priv fn contains_str(haystack: Vec<str>, needle: str) -> bool {
+    for item in haystack {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn classify_fatal_error(move err: TransportError) -> AssignError {
+    match move err {
+        .HttpStatus { status: 412, body } => .TooManyAssignments {
+            status: 412
+            detail: body
+        }
+        .HttpStatus { status: 400, body } => .NotEntitled {
+            status: 400
+            detail: body
+        }
+        .HttpStatus { status: 403, body } => .NotEntitled {
+            status: 403
+            detail: body
+        }
+        .HttpStatus { status, body } => .FatalTransport(.HttpStatus { status, body })
+        .ReadTimeout { message } => .FatalTransport(.ReadTimeout { message })
+        .ConnectionDropped { message } => .FatalTransport(.ConnectionDropped { message })
+        .SslOrProxy { message } => .FatalTransport(.SslOrProxy { message })
+        .Parse { message } => .FatalTransport(.Parse { message })
+    }
+}

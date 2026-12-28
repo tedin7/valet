@@ -1,0 +1,335 @@
+namespace tarmac
+
+// Resilient Google Colab GPU runtime allocator and assignment-reconciliation engine.
+//
+// `tarmac` solves two classic failure modes in Google Colab's `/tun/m/assign` API:
+// - **Orphaned GPU VMs after 30s proxy 503 timeouts** (`google-colab-cli#398`): a
+//   `POST /tun/m/assign` may time out at the proxy while the backend finishes booting
+//   the paid GPU VM. Minting a new `nbh` and retrying leaks the first VM and hits
+//   `HTTP 412 Precondition Failed`.
+// - **Dropped connections mid-assign** (`google-colab-cli#390`): `RemoteDisconnected`
+//   or read timeouts leave the assignment outcome unknown until reconciled against
+//   `/tun/m/assignments` and `GET /tun/m/assign` with the exact same `nbh`.
+//
+// The package is pure Blood (`caps: []`, zero `unsafe`, zero FFI). Network I/O and
+// sleeping are modeled through the `ColabTransport` and `Sleeper` services, with a
+// built-in deterministic `ColabTransport.Fake` layer for offline testing.
+
+/// Google Colab hardware accelerator selection.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Accelerator {
+    None
+    T4
+    L4
+    G4
+    A100
+    H100
+    V5E1
+    V6E1
+}
+
+/// Google Colab runtime variant.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Variant {
+    Default
+    Gpu
+    Tpu
+}
+
+/// Google Colab VM memory shape.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Shape {
+    Standard
+    HighRam
+}
+
+/// Exact provenance of a live assignment returned by `assign_resilient`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AcquisitionSource {
+    /// Provisioned directly by a successful `POST /tun/m/assign`.
+    DirectPost
+    /// Already bound to the notebook hash on the initial `GET /tun/m/assign`.
+    AlreadyAssigned
+    /// Adopted after an uncertain POST by diffing `/tun/m/assignments` against baseline.
+    ReconciledByList
+    /// Adopted after an uncertain POST via `GET /tun/m/assign` with the same `nbh`.
+    ReconciledByGet
+}
+
+/// Proxy connection credentials returned with an assigned Colab runtime.
+@derive(Eq, Show)
+pub struct RuntimeProxyInfo {
+    pub token: str
+    pub token_expires_in_seconds: u64
+    pub url: str
+}
+
+/// Summary of an active runtime returned by `GET /tun/m/assignments`.
+@derive(Eq, Show)
+pub struct ListedAssignment {
+    pub endpoint: str
+    pub accelerator: Accelerator
+    pub variant: Variant
+    pub shape: Shape
+}
+
+/// A live Colab runtime assignment ready for use.
+@derive(Eq, Show)
+pub struct LiveAssignment {
+    pub endpoint: str
+    pub accelerator: Accelerator
+    pub variant: Variant
+    pub shape: Shape
+    pub runtime_proxy_info: Option<RuntimeProxyInfo>
+    pub outcome: Option<u64>
+    pub source: AcquisitionSource
+}
+
+/// Compute-unit balance and GPU eligibility returned by `GET /tun/m/ccu-info`.
+@derive(Eq, Show)
+pub struct CcuInfo {
+    pub current_balance: f64
+    pub consumption_rate_hourly: f64
+    pub assignments_count: u64
+    pub eligible_gpus: Vec<Accelerator>
+    pub ineligible_gpus: Vec<Accelerator>
+}
+
+/// Explicit state union returned by `GET /tun/m/assign`.
+@derive(Eq, Show)
+pub enum AssignStep {
+    /// Runtime is not yet assigned; caller must POST using `xsrf_token`.
+    TokenNeeded { xsrf_token: str }
+    /// Runtime is already assigned to this `nbh`.
+    AlreadyAssigned(LiveAssignment)
+}
+
+/// Low-level transport or protocol error raised by `ColabTransport`.
+@derive(Eq, Show)
+pub enum TransportError {
+    HttpStatus { status: u64, body: str }
+    ReadTimeout { message: str }
+    ConnectionDropped { message: str }
+    SslOrProxy { message: str }
+    Parse { message: str }
+}
+
+/// High-level error returned by `assign_resilient`.
+@derive(Eq, Show)
+pub enum AssignError {
+    /// Colab rejected the request with HTTP 412 (too many active assignments) and no
+    /// uncertain in-flight request could be reconciled.
+    TooManyAssignments { status: u64, detail: str }
+    /// Account is not entitled to the requested accelerator/variant or sent invalid parameters.
+    NotEntitled { status: u64, detail: str }
+    /// All retry and reconciliation attempts were exhausted on transient errors.
+    TransientExhausted { attempts: u64, last_error: TransportError }
+    /// Non-retryable transport, TLS/proxy, or protocol error.
+    FatalTransport(TransportError)
+}
+
+/// Parameters identifying a desired Colab runtime assignment.
+@derive(Eq, Show)
+pub struct AssignRequest {
+    pub nbh: str
+    pub accelerator: Accelerator
+    pub shape: Shape
+    pub authuser: u64
+    pub version: str
+}
+
+/// Retry and active-reconciliation tuning for `assign_resilient`.
+@derive(Copy, Eq, Show)
+pub struct RetryConfig {
+    pub max_attempts: u64
+    pub initial_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub reconcile_polls_per_backoff: u64
+    pub late_412_reconcile_polls: u64
+}
+
+/// Returns the canonical Colab API string for an accelerator (`""` for `.None`).
+pub fn Accelerator.as_api_str(a: Accelerator) -> str {
+    match a {
+        .None => ""
+        .T4 => "T4"
+        .L4 => "L4"
+        .G4 => "G4"
+        .A100 => "A100"
+        .H100 => "H100"
+        .V5E1 => "V5E1"
+        .V6E1 => "V6E1"
+    }
+}
+
+/// Parses an accelerator string case-insensitively (`""` and `"NONE"` map to `.None`).
+pub fn Accelerator.from_api_str(raw: str) -> Option<Accelerator> {
+    let s = ascii_upper_trimmed(raw)
+    if s.is_empty() || s == "NONE" {
+        .Some(.None)
+    } else if s == "T4" {
+        .Some(.T4)
+    } else if s == "L4" {
+        .Some(.L4)
+    } else if s == "G4" {
+        .Some(.G4)
+    } else if s == "A100" {
+        .Some(.A100)
+    } else if s == "H100" {
+        .Some(.H100)
+    } else if s == "V5E1" {
+        .Some(.V5E1)
+    } else if s == "V6E1" {
+        .Some(.V6E1)
+    } else {
+        .None
+    }
+}
+
+/// Returns the Colab runtime `Variant` implied by this accelerator.
+pub fn Accelerator.variant(a: Accelerator) -> Variant {
+    match a {
+        .None => .Default
+        .T4 | .L4 | .G4 | .A100 | .H100 => .Gpu
+        .V5E1 | .V6E1 => .Tpu
+    }
+}
+
+/// Returns `true` when Colab requires high-RAM (`shape=hm`) for this accelerator.
+pub fn Accelerator.requires_high_ram(a: Accelerator) -> bool {
+    a is .L4 | .V5E1 | .V6E1
+}
+
+/// Returns the canonical Colab API string for a runtime variant.
+pub fn Variant.as_api_str(v: Variant) -> str {
+    match v {
+        .Default => "DEFAULT"
+        .Gpu => "GPU"
+        .Tpu => "TPU"
+    }
+}
+
+/// Parses a Colab runtime variant string case-insensitively.
+pub fn Variant.from_api_str(raw: str) -> Option<Variant> {
+    let s = ascii_upper_trimmed(raw)
+    if s.is_empty() || s == "DEFAULT" {
+        .Some(.Default)
+    } else if s == "GPU" {
+        .Some(.Gpu)
+    } else if s == "TPU" {
+        .Some(.Tpu)
+    } else {
+        .None
+    }
+}
+
+/// Returns the Colab query parameter value for a VM memory shape (`""` for standard, `"hm"` for high-RAM).
+pub fn Shape.as_query_str(s: Shape) -> str {
+    match s {
+        .Standard => ""
+        .HighRam => "hm"
+    }
+}
+
+/// Parses a Colab shape string (`""`, `"STANDARD"`, `"HM"`, `"HIGHMEM"`, `"HIGH_RAM"`).
+pub fn Shape.from_api_str(raw: str) -> Option<Shape> {
+    let s = ascii_upper_trimmed(raw)
+    if s.is_empty() || s == "STANDARD" || s == "DEFAULT" {
+        .Some(.Standard)
+    } else if s == "HM" || s == "HIGHMEM" || s == "HIGH_MEM" || s == "HIGHRAM" || s == "HIGH_RAM" {
+        .Some(.HighRam)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when the assignment was recovered via reconciliation rather than direct POST.
+pub fn LiveAssignment.is_reconciled(a: LiveAssignment) -> bool {
+    a.source is .ReconciledByList | .ReconciledByGet
+}
+
+/// Returns `true` when the transport error is transient and leaves POST outcome uncertain.
+pub fn TransportError.is_transient(err: TransportError) -> bool {
+    match err {
+        .HttpStatus { status, .. } => status == 502 || status == 503 || status == 504
+        .ReadTimeout { .. } => true
+        .ConnectionDropped { .. } => true
+        .SslOrProxy { .. } | .Parse { .. } => false
+    }
+}
+
+/// Creates a standard `AssignRequest` for `nbh` and `accelerator` with `authuser: 0`.
+pub fn AssignRequest.new(nbh: str, accelerator: Accelerator) -> AssignRequest {
+    AssignRequest {
+        nbh: nbh.clone()
+        accelerator
+        shape: .Standard
+        authuser: 0
+        version: ""
+    }
+}
+
+/// Returns a new `AssignRequest` with the requested memory shape.
+pub fn AssignRequest.with_shape(move req: AssignRequest, shape: Shape) -> AssignRequest {
+    AssignRequest { shape, ..req }
+}
+
+/// Returns a new `AssignRequest` with the requested Google `authuser` index.
+pub fn AssignRequest.with_authuser(move req: AssignRequest, authuser: u64) -> AssignRequest {
+    AssignRequest { authuser, ..req }
+}
+
+/// Returns a new `AssignRequest` with a Colab runtime version selector.
+pub fn AssignRequest.with_version(move req: AssignRequest, version: str) -> AssignRequest {
+    AssignRequest { version: version.clone(), ..req }
+}
+
+/// Returns conservative production defaults for `assign_resilient`.
+pub fn RetryConfig.default() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 4
+        initial_backoff_ms: 1000
+        max_backoff_ms: 16_000
+        reconcile_polls_per_backoff: 2
+        late_412_reconcile_polls: 2
+    }
+}
+
+/// Sets the maximum number of POST attempts (minimum 1).
+pub fn RetryConfig.with_max_attempts(cfg: RetryConfig, max_attempts: u64) -> RetryConfig {
+    RetryConfig { max_attempts, ..cfg }
+}
+
+/// Sets the initial backoff duration in milliseconds.
+pub fn RetryConfig.with_initial_backoff_ms(cfg: RetryConfig, initial_backoff_ms: u64) -> RetryConfig {
+    RetryConfig { initial_backoff_ms, ..cfg }
+}
+
+/// Sets the maximum exponential backoff cap in milliseconds.
+pub fn RetryConfig.with_max_backoff_ms(cfg: RetryConfig, max_backoff_ms: u64) -> RetryConfig {
+    RetryConfig { max_backoff_ms, ..cfg }
+}
+
+/// Sets how many active reconciliation polls run during each backoff window.
+pub fn RetryConfig.with_reconcile_polls_per_backoff(cfg: RetryConfig, reconcile_polls_per_backoff: u64) -> RetryConfig {
+    RetryConfig { reconcile_polls_per_backoff, ..cfg }
+}
+
+/// Sets how many reconciliation polls run when HTTP 412 follows an uncertain POST.
+pub fn RetryConfig.with_late_412_reconcile_polls(cfg: RetryConfig, late_412_reconcile_polls: u64) -> RetryConfig {
+    RetryConfig { late_412_reconcile_polls, ..cfg }
+}
+
+priv fn ascii_upper_trimmed(raw: str) -> str {
+    let t = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
