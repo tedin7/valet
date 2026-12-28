@@ -30,7 +30,7 @@ Automated Google Colab clients routinely leak paid GPU VMs under two recurring f
 ## Install
 
 ```sh
-blood pkg add github:tedin7/blood-tarmac@v0.1.0
+blood pkg add github:tedin7/blood-tarmac@v0.1.1 --name tarmac
 blood pkg lock
 ```
 
