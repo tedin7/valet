@@ -1,0 +1,29 @@
+# valet
+
+> Pure-Blood (`caps: []`) resilient Google Colab GPU/TPU allocation and anti-orphan reconciliation state machine for timeout/disconnect recovery (#398/#390).
+
+- Homepage: https://tedin7.github.io/valet/
+- Repository: https://github.com/tedin7/valet
+- Latest tag: v0.2.0
+- License: MIT.
+
+## Install
+
+```sh
+blood pkg add https://github.com/tedin7/valet.git --tag v0.2.0 --name valet
+```
+
+## Verify
+
+```sh
+blood check && blood test
+```
+
+## Key Docs
+
+- [README](https://github.com/tedin7/valet/blob/main/README.md)
+- [Agent Skill](https://github.com/tedin7/valet/blob/main/skills/valet/SKILL.md)
+- [Contributing](https://github.com/tedin7/valet/blob/main/CONTRIBUTING.md)
+- [Join](https://github.com/tedin7/valet/blob/main/JOIN.md)
+- [Roadmap](https://github.com/tedin7/valet/blob/main/docs/ROADMAP.md)
+- [Security](https://github.com/tedin7/valet/blob/main/SECURITY.md)

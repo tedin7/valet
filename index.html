@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>valet — Resilient Colab GPU Allocator in Pure Blood</title>
+<meta name="description" content="An explicit anti-orphan reconciliation state machine for Google Colab GPU/TPU runtimes, built to survive edge timeouts (#398) and dropped sockets (#390).">
+<link rel="canonical" href="https://tedin7.github.io/valet/">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23141316'/><path d='M8 21h16l-2-9-6 4-6-4z' fill='none' stroke='%23eab308' stroke-width='2.2' stroke-linejoin='round'/><circle cx='16' cy='24' r='2' fill='%2322c55e'/></svg>">
+<meta property="og:type" content="website">
+<meta property="og:title" content="valet — Resilient Colab GPU Allocator in Pure Blood">
+<meta property="og:description" content="An explicit anti-orphan reconciliation state machine for Google Colab GPU/TPU runtimes, built to survive edge timeouts (#398) and dropped sockets (#390).">
+<meta property="og:url" content="https://tedin7.github.io/valet/">
+<meta property="og:image" content="https://tedin7.github.io/valet/site/share.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="valet — Resilient Colab GPU Allocator in Pure Blood">
+<meta name="twitter:description" content="An explicit anti-orphan reconciliation state machine for Google Colab GPU/TPU runtimes, built to survive edge timeouts (#398) and dropped sockets (#390).">
+<meta name="twitter:image" content="https://tedin7.github.io/valet/site/share.png">
+<style>
+  :root {
+    --bg: #141316;
+    --surface: #1c1a1f;
+    --card: #222026;
+    --ink: #f3efe6;
+    --muted: #b5afa6;
+    --a1: #eab308;
+    --a2: #22c55e;
+    --a1-ink: #141316;
+    --border: #38343d;
+    --font-h: Georgia, 'Liberation Serif', Cambria, serif;
+    --font-b: system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --font-m: 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-b);
+    font-size: 15.5px;
+    line-height: 1.6;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--a1); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header.topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding-bottom: 18px; margin-bottom: 22px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-family: var(--font-h); font-weight: 700; font-size: 18px; color: var(--ink); }
+  nav.links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; font-weight: 500; }
+  .eyebrow { font-family: var(--font-m); font-size: 12px; letter-spacing: 0.08em; color: var(--a1); font-weight: 700; margin: 0 0 8px; }
+  h1 { font-family: var(--font-h); font-size: clamp(2.1rem, 5vw, 3.2rem); line-height: 1.08; margin: 0 0 12px; letter-spacing: -0.02em; }
+  h2 { font-family: var(--font-h); font-size: clamp(1.35rem, 2.5vw, 1.7rem); margin: 40px 0 14px; }
+  h3 { margin: 0 0 6px; font-size: 16px; color: var(--ink); }
+  p.lead { margin: 0 0 18px; color: var(--muted); font-size: 16px; }
+  .copy-box {
+    display: flex; align-items: center; gap: 8px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; max-width: 100%; overflow: hidden;
+  }
+  .copy-box code {
+    font-family: var(--font-m); font-size: 13px; color: var(--ink);
+    overflow-x: auto; white-space: nowrap; flex: 1; padding: 4px 2px;
+  }
+  button.copy-btn, button.ctrl-btn {
+    cursor: pointer; border: 1px solid var(--a1); background: var(--a1); color: var(--a1-ink);
+    font-family: var(--font-m); font-size: 12px; font-weight: 700; padding: 7px 12px;
+    border-radius: 7px; white-space: nowrap; flex-shrink: 0;
+  }
+  button.btn-ghost {
+    cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--ink);
+    font-family: var(--font-m); font-size: 12px; padding: 6px 10px; border-radius: 7px; white-space: nowrap;
+  }
+  button.btn-ghost:hover { border-color: var(--a1); color: var(--a1); }
+  .video-wrap {
+    position: relative; border-radius: 12px; overflow: hidden;
+    border: 1px solid var(--border); background: var(--surface);
+  }
+  .video-wrap video { display: block; width: 100%; height: auto; aspect-ratio: 16/9; }
+  .video-bar {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted);
+    font-family: var(--font-m);
+  }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 26px 0; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .stat-v { display: block; font-family: var(--font-m); font-weight: 700; font-size: 19px; color: var(--a1); }
+  .stat-l { display: block; font-size: 13px; color: var(--muted); }
+  .feat { background: var(--card); border: 1px solid var(--border); padding: 18px; }
+  .feat p { margin: 0; font-size: 15px; color: var(--muted); }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  table { width: 100%; border-collapse: collapse; min-width: 520px; }
+  th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-family: var(--font-m); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--surface); }
+  tr:last-child td { border-bottom: 0; }
+  td code { font-family: var(--font-m); font-size: 13px; color: var(--ink); word-break: break-word; }
+  .issues-list { display: flex; flex-direction: column; gap: 10px; }
+  .issue-card {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  }
+  .issue-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1; min-width: 220px; }
+  .pill {
+    font-family: var(--font-m); font-size: 11px; font-weight: 700; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid var(--a2); color: var(--ink); background: var(--surface);
+  }
+  .issue-title { font-weight: 600; font-size: 15px; color: var(--ink); }
+  footer {
+    margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border);
+    font-size: 13.5px; color: var(--muted); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
+  }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+  
+          .shell { max-width: 960px; margin: 0 auto; padding: 36px 20px 72px; }
+          .hero { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 18px; border-bottom: 1px solid var(--a1); padding-bottom: 32px; }
+          .hero p.lead { max-width: 660px; }
+          .video-wrap { max-width: 780px; width: 100%; }
+          .feats { display: grid; grid-template-columns: 1fr; gap: 12px; }
+          @media(min-width:700px){ .feats { grid-template-columns: repeat(2,1fr); } }
+          .feat { border: 1px solid var(--border); border-radius: 12px; }
+        
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#141316"/><path d="M8 21h16l-2-9-6 4-6-4z" fill="none" stroke="#eab308" stroke-width="2.2" stroke-linejoin="round"/><circle cx="16" cy="24" r="2" fill="#22c55e"/></svg><span>valet</span></div>
+    <nav class="links" aria-label="Primary">
+      <a href="#features">Highlights</a>
+      <a href="#usage">You need / You write</a>
+      <a href="#skill">Agent Skill</a>
+      <a href="#issues">Send your agent</a>
+      <a href="https://github.com/tedin7/valet">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow">ANTI-ORPHAN FSM · CAPS: []</p>
+        <h1>valet</h1>
+        <p class="lead">An explicit anti-orphan reconciliation state machine for Google Colab GPU/TPU runtimes, built to survive edge timeouts (#398) and dropped sockets (#390).</p>
+        <div class="copy-box" role="region" aria-label="Install command">
+          <code>blood pkg add https://github.com/tedin7/valet.git --tag v0.2.0 --name valet</code>
+          <button class="copy-btn" data-copy="blood pkg add https://github.com/tedin7/valet.git --tag v0.2.0 --name valet">Copy</button>
+        </div>
+        <div class="cta-row">
+          <a class="btn-ghost" href="https://github.com/tedin7/valet" style="padding:7px 12px;border:1px solid var(--border);border-radius:7px;font-family:var(--font-m);font-size:12px;">View source</a>
+          <a class="btn-ghost" href="https://github.com/tedin7/valet/blob/main/JOIN.md" style="padding:7px 12px;border:1px solid var(--border);border-radius:7px;font-family:var(--font-m);font-size:12px;">JOIN.md</a>
+        </div>
+      </div>
+
+      <div class="video-wrap">
+        <video id="demo-video" src="site/demo.mp4" poster="site/share.png" autoplay loop muted playsinline preload="metadata"></video>
+        <div class="video-bar">
+          <span>site/demo.mp4 · seamless loop</span>
+          <button id="toggle-video" class="btn-ghost" type="button" aria-pressed="false">Pause</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="stats" aria-label="Key metrics">
+      <div class="stat"><span class="stat-v">#398/#390</span><span class="stat-l">timeout safe</span></div><div class="stat"><span class="stat-v">1 MiB</span><span class="stat-l">max JSON bound</span></div><div class="stat"><span class="stat-v">8</span><span class="stat-l">GPU/TPU shapes</span></div><div class="stat"><span class="stat-v">caps: []</span><span class="stat-l">pure Blood</span></div>
+    </section>
+
+    <section id="features">
+      <h2>What it brings</h2>
+      <div class="feats"><article class="feat"><h3>Baseline Endpoint Snapshot</h3><p>Captures active assignments via list_assignments() before sending any mutating POST /tun/m/assign.</p></article><article class="feat"><h3>Immutable nbh Retries</h3><p>Bounded exponential backoff that never mints a fresh notebook hash, preventing duplicate orphan VMs.</p></article><article class="feat"><h3>Late HTTP 412 Guard</h3><p>Reconciles uncertain prior POSTs before failing with TooManyAssignments; immediate 412s fail fast.</p></article><article class="feat"><h3>Effect-Injected Testing</h3><p>ColabTransport and Sleeper effect services enable 100% deterministic offline tests via ColabTransport.Fake.</p></article></div>
+    </section>
+
+    <section id="usage">
+      <h2>You need &nbsp;|&nbsp; You write</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>You need</th><th>You write</th></tr></thead>
+          <tbody><tr><td>Create GPU request</td><td><code>let req = valet.AssignRequest.new(&quot;nbh-demo-1&quot;, .L4)</code></td></tr><tr><td>Run resilient allocator</td><td><code>try valet.assign_resilient(req, valet.RetryConfig.default())</code></td></tr><tr><td>Strip Colab XSSI prefix</td><td><code>let clean = valet.strip_xssi_prefix(raw_body)</code></td></tr><tr><td>Check reconciled status</td><td><code>live.is_reconciled()</code></td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="skill">
+      <h2>Give your coding agent the skill</h2>
+      <p class="lead" style="font-size:15px;">Install <code>skills/valet/SKILL.md</code> so Claude Code, Codex, Kimi, or OpenCode know the exact API, safety rules, and verification commands.</p>
+      <div class="copy-box">
+        <code>npx skills add tedin7/valet</code>
+        <button class="copy-btn" data-copy="npx skills add tedin7/valet">Copy</button>
+      </div>
+    </section>
+
+    <section id="issues">
+      <h2>Send your agent</h2>
+      <p class="lead" style="font-size:15px;">Pick an open issue below (fetched live from GitHub API) and copy a ready-to-run prompt for your coding agent.</p>
+      <div id="issues-list" class="issues-list">
+        <div class="issue-card"><div class="issue-meta"><span class="pill">good first issue</span><span class="issue-title">Add Live transport adapter guide using pkg/http</span></div><button class="btn-ghost copy-btn" data-copy="Explore https://github.com/tedin7/valet and propose a minimal PR for: Add Live transport adapter guide using pkg/http">Copy agent prompt</button></div><div class="issue-card"><div class="issue-meta"><span class="pill">good first issue</span><span class="issue-title">Add fuzz tests for parse_assignments_response truncation</span></div><button class="btn-ghost copy-btn" data-copy="Explore https://github.com/tedin7/valet and propose a minimal PR for: Add fuzz tests for parse_assignments_response truncation">Copy agent prompt</button></div><div class="issue-card"><div class="issue-meta"><span class="pill">documentation</span><span class="issue-title">Document state transitions for HTTP 412 late reconciliation</span></div><button class="btn-ghost copy-btn" data-copy="Explore https://github.com/tedin7/valet and propose a minimal PR for: Document state transitions for HTTP 412 late reconciliation">Copy agent prompt</button></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Independent project, MIT licensed. Deliberately excludes HTTP/TLS/OAuth so the core state machine remains caps: [] and dependency-free.</span>
+    <span><a href="https://github.com/tedin7/valet/blob/main/llms.txt">llms.txt</a> · <a href="https://github.com/tedin7/valet/blob/main/SECURITY.md">SECURITY.md</a> · <a href="https://github.com/tedin7/valet/blob/main/docs/ROADMAP.md">ROADMAP</a></span>
+  </footer>
+</div>
+
+<script>
+(function(){
+  document.addEventListener('click', function(e){
+    var b = e.target.closest('.copy-btn');
+    if(!b) return;
+    var text = b.getAttribute('data-copy') || '';
+    if(!navigator.clipboard) return;
+    navigator.clipboard.writeText(text).then(function(){
+      var old = b.textContent;
+      b.textContent = 'Copied';
+      setTimeout(function(){ b.textContent = old; }, 1400);
+    });
+  });
+
+  var v = document.getElementById('demo-video');
+  var t = document.getElementById('toggle-video');
+  var rm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if(v && rm){ v.pause(); if(t){ t.textContent = 'Play'; t.setAttribute('aria-pressed','true'); } }
+  if(v && t){
+    t.addEventListener('click', function(){
+      if(v.paused){ v.play(); t.textContent='Pause'; t.setAttribute('aria-pressed','false'); }
+      else { v.pause(); t.textContent='Play'; t.setAttribute('aria-pressed','true'); }
+    });
+  }
+
+  var box = document.getElementById('issues-list');
+  fetch('https://api.github.com/repos/tedin7/valet/issues?state=open&per_page=10')
+    .then(function(r){ return r.ok ? r.json() : []; })
+    .then(function(items){
+      if(!Array.isArray(items)) return;
+      var real = items.filter(function(i){ return !i.pull_request; });
+      if(real.length === 0) return;
+      box.textContent = '';
+      real.forEach(function(it){
+        var card = document.createElement('div');
+        card.className = 'issue-card';
+        var meta = document.createElement('div');
+        meta.className = 'issue-meta';
+        var pill = document.createElement('span');
+        pill.className = 'pill';
+        pill.textContent = (it.labels && it.labels[0]) ? it.labels[0].name : ('#' + it.number);
+        var link = document.createElement('a');
+        link.className = 'issue-title';
+        link.href = it.html_url;
+        link.textContent = '#' + it.number + ' ' + it.title;
+        meta.appendChild(pill);
+        meta.appendChild(link);
+        var btn = document.createElement('button');
+        btn.className = 'btn-ghost copy-btn';
+        btn.type = 'button';
+        var prompt = 'Read https://github.com/tedin7/valet/issues/' + it.number + ' and prepare a minimal, tested PR fixing: ' + it.title;
+        btn.setAttribute('data-copy', prompt);
+        btn.textContent = 'Copy agent prompt';
+        card.appendChild(meta);
+        card.appendChild(btn);
+        box.appendChild(card);
+      });
+    })
+    .catch(function(){});
+})();
+</script>
+</body>
+</html>

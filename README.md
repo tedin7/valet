@@ -1,3 +1,18 @@
+<p align="center">
+  <a href="https://tedin7.github.io/valet/">
+    <img src="site/headline.png" alt="valet" width="838">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/valet/"><strong>Website</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="skills/valet/SKILL.md">Agent Skill</a> ·
+  <a href="JOIN.md">Join</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
 # valet
 
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/valet.svg)](https://bloodpkg.org/pkg/tedin7/valet/)
@@ -103,3 +118,19 @@ blood lint
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## Agent Skill
+
+Give your coding agent exact knowledge of `valet`:
+
+```sh
+npx skills add tedin7/valet
+```
+
+## Help build it
+
+Pick an open issue at [https://github.com/tedin7/valet/issues](https://github.com/tedin7/valet/issues) or read [JOIN.md](JOIN.md), then send your agent:
+
+> Clone `https://github.com/tedin7/valet`, install the skill (`npx skills add tedin7/valet`), read `AGENTS.md`, pick an open `good first issue`, implement the smallest tested fix (`blood check && blood test`), and open a PR summary.
