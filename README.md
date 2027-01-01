@@ -17,6 +17,15 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/valet.svg)](https://bloodpkg.org/pkg/tedin7/valet/)
 
+<p align="center">
+  <a href="https://tedin7.github.io/valet/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="valet live demo preview">
+    </picture>
+  </a>
+</p>
+
 A careful GPU valet in pure Blood: resilient Google Colab GPU/TPU runtime allocator and assignment-reconciliation state machine (`package valet`).
 
 > Independent project — not part of Blood.
